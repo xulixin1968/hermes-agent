@@ -83,6 +83,188 @@ def test_retention_bounds_terminal_history_but_preserves_inflight(monkeypatch, t
     assert executions.latest_execution("live")["status"] == "running"
 
 
+def _write_retention_config(raw_value):
+    """Write a real config.yaml into the isolated HERMES_HOME."""
+    from hermes_constants import get_hermes_home
+
+    home = get_hermes_home()
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "config.yaml").write_text(
+        f"cron:\n  max_terminal_executions: {raw_value}\n", encoding="utf-8"
+    )
+
+
+def test_resolve_max_terminal_executions_accepts_valid_values():
+    from cron.executions import (
+        DEFAULT_MAX_TERMINAL_EXECUTIONS,
+        resolve_max_terminal_executions,
+    )
+
+    cases = [
+        (None, DEFAULT_MAX_TERMINAL_EXECUTIONS),  # unset → shipped default
+        (1, 1),
+        (5000, 5000),
+        ("25", 25),
+        ("  10  ", 10),
+        (250.0, 250),
+    ]
+    for raw, expected in cases:
+        assert resolve_max_terminal_executions(raw) == expected, raw
+
+
+def test_resolve_max_terminal_executions_rejects_invalid_values():
+    import pytest
+
+    from cron.executions import resolve_max_terminal_executions
+
+    invalid = [
+        True, False,           # booleans are not caps
+        0, -1, -1000,          # zero/negative would wipe or corrupt history
+        0.0, -3.0, 1.5,        # fractional / non-positive floats
+        float("inf"), float("nan"),
+        "", "   ",             # empty strings
+        "0", "-1", "+5",       # non-positive / signed strings
+        "1.5", "abc", "1000x", "1_000",
+        [1000], {"cap": 1000},
+    ]
+    for raw in invalid:
+        with pytest.raises(ValueError):
+            resolve_max_terminal_executions(raw)
+
+
+def test_default_config_ships_module_default_cap():
+    """The shipped config default and the module default must agree, and the
+    shipped value must pass its own validation."""
+    from cron.executions import (
+        DEFAULT_MAX_TERMINAL_EXECUTIONS,
+        resolve_max_terminal_executions,
+    )
+    from hermes_cli.config_defaults import DEFAULT_CONFIG
+
+    configured = DEFAULT_CONFIG["cron"]["max_terminal_executions"]
+    assert configured == DEFAULT_MAX_TERMINAL_EXECUTIONS
+    assert resolve_max_terminal_executions(configured) == DEFAULT_MAX_TERMINAL_EXECUTIONS
+
+
+def test_default_cap_applies_without_user_config(monkeypatch, tmp_path):
+    executions = _point_ledger(monkeypatch, tmp_path)
+
+    assert (
+        executions.current_max_terminal_executions()
+        == executions.DEFAULT_MAX_TERMINAL_EXECUTIONS
+    )
+
+
+def test_config_cap_applies_end_to_end(monkeypatch, tmp_path):
+    """Real config.yaml in an isolated HERMES_HOME drives the prune cap."""
+    executions = _point_ledger(monkeypatch, tmp_path)
+    _write_retention_config(2)
+
+    assert executions.current_max_terminal_executions() == 2
+
+    inflight = executions.create_execution("live", source="builtin")
+    executions.mark_execution_running(inflight["id"])
+    for index in range(6):
+        row = executions.create_execution(f"done-{index}", source="builtin")
+        executions.finish_execution(row["id"], success=True)
+
+    records = executions.list_executions(limit=100)
+    assert len([row for row in records if row["status"] == "completed"]) == 2
+    assert executions.latest_execution("live")["status"] == "running"
+
+
+def test_monkeypatched_module_constant_wins_over_config(monkeypatch, tmp_path):
+    """The existing test injection point must beat a configured value."""
+    executions = _point_ledger(monkeypatch, tmp_path)
+    _write_retention_config(500)
+    monkeypatch.setattr(executions, "MAX_TERMINAL_EXECUTIONS", 3)
+
+    assert executions.current_max_terminal_executions() == 3
+
+    for index in range(8):
+        row = executions.create_execution(f"done-{index}", source="builtin")
+        executions.finish_execution(row["id"], success=True)
+    records = executions.list_executions(limit=100)
+    assert len([row for row in records if row["status"] == "completed"]) == 3
+
+
+def test_env_var_does_not_override_configured_cap(monkeypatch, tmp_path):
+    """No HERMES_* env override exists for this setting — config.yaml wins."""
+    executions = _point_ledger(monkeypatch, tmp_path)
+    _write_retention_config(7)
+    monkeypatch.setenv("HERMES_CRON_MAX_EXECUTIONS", "99999")
+    monkeypatch.setenv("HERMES_CRON_MAX_TERMINAL_EXECUTIONS", "99999")
+
+    assert executions.current_max_terminal_executions() == 7
+
+
+def test_env_var_does_not_override_default_cap(monkeypatch, tmp_path):
+    executions = _point_ledger(monkeypatch, tmp_path)
+    monkeypatch.setenv("HERMES_CRON_MAX_EXECUTIONS", "5")
+    monkeypatch.setenv("HERMES_CRON_MAX_TERMINAL_EXECUTIONS", "5")
+
+    assert (
+        executions.current_max_terminal_executions()
+        == executions.DEFAULT_MAX_TERMINAL_EXECUTIONS
+    )
+
+
+def test_invalid_configured_cap_fails_closed_without_deleting(monkeypatch, tmp_path, caplog):
+    """An invalid cap must skip pruning entirely — never coerce and delete."""
+    import logging
+
+    import pytest
+
+    executions = _point_ledger(monkeypatch, tmp_path)
+    _write_retention_config(0)
+
+    with pytest.raises(ValueError):
+        executions.current_max_terminal_executions()
+
+    inflight = executions.create_execution("live", source="builtin")
+    executions.mark_execution_running(inflight["id"])
+    with caplog.at_level(logging.ERROR, logger="cron.executions"):
+        for index in range(5):
+            row = executions.create_execution(f"done-{index}", source="builtin")
+            executions.finish_execution(row["id"], success=True)
+
+    records = executions.list_executions(limit=100)
+    assert len([row for row in records if row["status"] == "completed"]) == 5
+    assert executions.latest_execution("live")["status"] == "running"
+    assert any(
+        "max_terminal_executions" in record.message for record in caplog.records
+    )
+
+
+def test_non_numeric_configured_cap_fails_closed_without_deleting(monkeypatch, tmp_path):
+    executions = _point_ledger(monkeypatch, tmp_path)
+    _write_retention_config("not-a-number")
+
+    for index in range(4):
+        row = executions.create_execution(f"done-{index}", source="builtin")
+        executions.finish_execution(row["id"], success=True)
+
+    records = executions.list_executions(limit=100)
+    assert len([row for row in records if row["status"] == "completed"]) == 4
+
+
+def test_recover_prune_honors_configured_cap(monkeypatch, tmp_path):
+    """The restart-recovery prune path resolves the same configured cap."""
+    executions = _point_ledger(monkeypatch, tmp_path)
+    _write_retention_config(2)
+
+    for index in range(5):
+        executions.create_execution(f"dead-{index}", source="builtin")
+    monkeypatch.setattr(executions, "_PROCESS_ID", "another-process")
+    monkeypatch.setattr(executions, "_owner_is_live", lambda pid, started_at: False)
+
+    assert executions.recover_interrupted_executions() == 5
+
+    records = executions.list_executions(limit=100)
+    assert len(records) == 2
+    assert all(row["status"] == "unknown" for row in records)
+
+
 def test_corrupt_store_fails_closed_without_overwrite(monkeypatch, tmp_path):
     executions = _point_ledger(monkeypatch, tmp_path)
     executions.EXECUTIONS_FILE.parent.mkdir(parents=True)

@@ -7,6 +7,7 @@ proved gone. Terminal states are immutable.
 
 from __future__ import annotations
 
+import logging
 import os
 import sqlite3
 import threading
@@ -17,11 +18,19 @@ from typing import Any, Dict, Iterator, List, Optional
 from hermes_constants import get_hermes_home
 from hermes_time import now as _hermes_now
 
+logger = logging.getLogger(__name__)
+
 # Optional test override. Production resolves the path at transaction time so
 # dashboard operations that temporarily enter another profile cannot leak that
 # profile's execution records into the import-time home.
 EXECUTIONS_FILE: Optional[Path] = None
-MAX_TERMINAL_EXECUTIONS = 1000
+# Shipped default for the terminal-history retention cap, plus the module
+# constant tests inject through. Production resolves the live cap from
+# ``cron.max_terminal_executions`` in config.yaml whenever the constant still
+# holds the shipped default; ``monkeypatch.setattr`` of MAX_TERMINAL_EXECUTIONS
+# to any other value wins over config (#93616).
+DEFAULT_MAX_TERMINAL_EXECUTIONS = 1000
+MAX_TERMINAL_EXECUTIONS = DEFAULT_MAX_TERMINAL_EXECUTIONS
 _TERMINAL_STATES = ("completed", "failed", "unknown")
 _lock = threading.RLock()
 _PROCESS_ID = uuid.uuid4().hex
@@ -124,9 +133,109 @@ def _owner_is_live(pid: int, started_at: Optional[int]) -> bool:
     return current is not None and current == started_at
 
 
-def _prune_unlocked(conn: sqlite3.Connection) -> None:
-    limit = max(0, int(MAX_TERMINAL_EXECUTIONS))
-    conn.execute(
+def _retention_error(value: Any) -> ValueError:
+    return ValueError(
+        f"cron.max_terminal_executions must be a whole number >= 1, got {value!r}"
+    )
+
+
+def resolve_max_terminal_executions(
+    value: Any, *, default: int = DEFAULT_MAX_TERMINAL_EXECUTIONS
+) -> int:
+    """Validate one configured terminal-history retention cap.
+
+    Accepts integers ``>= 1``, whole-number floats, and digit-only strings.
+    ``None`` means "unset" and resolves to *default*. Everything else —
+    booleans, zero, negatives, fractional floats, empty or non-numeric
+    strings — raises ``ValueError``. Pruning callers must treat that as
+    fail-closed (skip the DELETE); silently coercing e.g. ``-1`` to ``0``
+    would wipe the entire terminal ledger.
+    """
+    if value is None:
+        return int(default)
+    if isinstance(value, bool):
+        raise _retention_error(value)
+    if isinstance(value, int):
+        if value < 1:
+            raise _retention_error(value)
+        return value
+    if isinstance(value, float):
+        if not value.is_integer() or value < 1:
+            raise _retention_error(value)
+        return int(value)
+    if isinstance(value, str):
+        stripped = value.strip()
+        # isdigit() rejects signs, decimals, underscores, and empty strings;
+        # int() can still fail on exotic unicode digits isdigit() accepts.
+        if not stripped.isdigit():
+            raise _retention_error(value)
+        try:
+            parsed = int(stripped)
+        except ValueError:
+            raise _retention_error(value) from None
+        if parsed < 1:
+            raise _retention_error(value)
+        return parsed
+    raise _retention_error(value)
+
+
+def current_max_terminal_executions() -> int:
+    """Resolve the live terminal-history cap for this process.
+
+    Precedence:
+
+    1. ``MAX_TERMINAL_EXECUTIONS``, when a test (or caller) replaced the
+       shipped default — preserves the existing
+       ``monkeypatch.setattr(executions, "MAX_TERMINAL_EXECUTIONS", N)``
+       injection point.
+    2. ``cron.max_terminal_executions`` from the active profile's
+       config.yaml, via the read-only config fast path.
+    3. :data:`DEFAULT_MAX_TERMINAL_EXECUTIONS`.
+
+    There is deliberately no environment-variable override — behavioral
+    settings live in config.yaml. Raises ``ValueError`` when the resolved
+    value is invalid or the config is unreadable, so pruning callers can
+    fail closed instead of deleting with a wrong cap.
+    """
+    if MAX_TERMINAL_EXECUTIONS != DEFAULT_MAX_TERMINAL_EXECUTIONS:
+        return resolve_max_terminal_executions(MAX_TERMINAL_EXECUTIONS)
+    try:
+        from hermes_cli.config import load_config_readonly
+
+        config = load_config_readonly()
+    except Exception as exc:
+        raise ValueError(
+            f"could not read cron.max_terminal_executions from config.yaml: {exc}"
+        ) from exc
+    cron_config = config.get("cron") if isinstance(config, dict) else None
+    if cron_config is None:
+        return DEFAULT_MAX_TERMINAL_EXECUTIONS
+    if not isinstance(cron_config, dict):
+        raise ValueError(
+            "cron section in config.yaml must be a mapping, got "
+            f"{type(cron_config).__name__}"
+        )
+    return resolve_max_terminal_executions(cron_config.get("max_terminal_executions"))
+
+
+def _prune_unlocked(conn: sqlite3.Connection) -> int:
+    """Prune the oldest terminal rows beyond the retention cap.
+
+    In-flight (``claimed``/``running``) rows are never touched. On an
+    invalid or unreadable cap this fails closed: it logs and deletes
+    nothing rather than pruning with a wrong limit. Returns the number
+    of rows deleted.
+    """
+    try:
+        limit = current_max_terminal_executions()
+    except ValueError as exc:
+        logger.error(
+            "Skipping cron execution-history prune — %s. Fix "
+            "cron.max_terminal_executions in config.yaml to resume pruning.",
+            exc,
+        )
+        return 0
+    cur = conn.execute(
         """DELETE FROM executions WHERE id IN (
              SELECT id FROM executions
              WHERE status IN ('completed','failed','unknown')
@@ -134,6 +243,7 @@ def _prune_unlocked(conn: sqlite3.Connection) -> None:
            )""",
         (limit,),
     )
+    return cur.rowcount
 
 
 def create_execution(job_id: str, *, source: str) -> Dict[str, Any]:
