@@ -749,6 +749,174 @@ export const api = {
   // runs under. Omitted/empty profile = the dashboard's own profile.
   getSkills: (profile?: string) =>
     fetchJSON<SkillInfo[]>(`/api/skills${profileQuery(profile)}`),
+  getWisdomStatus: (profile?: string) =>
+    fetchJSON<WisdomStatus>(`/api/wisdom/status${profileQuery(profile)}`),
+  setupWisdom: (profile?: string) =>
+    fetchJSON<ActionResponse>("/api/wisdom/setup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        accept_disclosure: true,
+        profile: profile || undefined,
+      }),
+    }),
+  scanWisdom: (skill?: string, profile?: string) =>
+    fetchJSON<ActionResponse>("/api/wisdom/scan", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        skill: skill || undefined,
+        profile: profile || undefined,
+      }),
+    }),
+  getWisdomCandidates: (profile?: string) =>
+    fetchJSON<{ candidates: WisdomCandidate[] }>(
+      `/api/wisdom/candidates${profileQuery(profile)}`,
+    ),
+  getWisdomEvents: (profile?: string, sessionId?: string) => {
+    const params = new URLSearchParams();
+    if (profile) params.set("profile", profile);
+    if (sessionId) params.set("session_id", sessionId);
+    const query = params.toString();
+    return fetchJSON<{ events: WisdomCandidateEvent[] }>(
+      `/api/wisdom/events${query ? `?${query}` : ""}`,
+    );
+  },
+  getWisdomDiscovery: (profile?: string) =>
+    fetchJSON<WisdomDiscovery>(`/api/wisdom/discovery${profileQuery(profile)}`),
+  getWisdomDrafts: (profile?: string) =>
+    fetchJSON<{ drafts: WisdomDraft[] }>(
+      `/api/wisdom/drafts${profileQuery(profile)}`,
+    ),
+  getWisdomSkill: (skillId: string, profile?: string) =>
+    fetchJSON<WisdomSkillDetail>(
+      `/api/wisdom/skills/${encodeURIComponent(skillId)}${profileQuery(profile)}`,
+    ),
+  getWisdomVersionContent: (
+    skillId: string,
+    version: number,
+    profile?: string,
+  ) =>
+    fetchJSON<WisdomVersionContent>(
+      `/api/wisdom/skills/${encodeURIComponent(skillId)}/versions/${version}/content${profileQuery(profile)}`,
+    ),
+  getWisdomInstallations: (profile?: string) =>
+    fetchJSON<WisdomInstallations>(
+      `/api/wisdom/installations${profileQuery(profile)}`,
+    ),
+  checkWisdom: (profile?: string) =>
+    fetchJSON<Record<string, unknown>>("/api/wisdom/check", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        profile: profile || undefined,
+        apply_automatic: true,
+      }),
+    }),
+  planWisdomInstall: (reference: string, profile?: string) =>
+    fetchJSON<WisdomActionPlan>("/api/wisdom/install/plan", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ reference, profile: profile || undefined }),
+    }),
+  applyWisdomInstall: (
+    receipt: string,
+    acceptPartial: boolean,
+    profile?: string,
+  ) =>
+    fetchJSON<Record<string, unknown>>("/api/wisdom/install/apply", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        receipt,
+        accept_partial: acceptPartial,
+        profile: profile || undefined,
+      }),
+    }),
+  planWisdomUpdate: (skillId: string, profile?: string) =>
+    fetchJSON<WisdomActionPlan>("/api/wisdom/update/plan", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ skill_id: skillId, profile: profile || undefined }),
+    }),
+  applyWisdomUpdate: (
+    receipt: string,
+    confirmations: {
+      acceptSensitive: boolean;
+      acceptPartial: boolean;
+      preserveModified: boolean;
+    },
+    profile?: string,
+  ) =>
+    fetchJSON<Record<string, unknown>>("/api/wisdom/update/apply", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        receipt,
+        accept_sensitive: confirmations.acceptSensitive,
+        accept_partial: confirmations.acceptPartial,
+        preserve_modified: confirmations.preserveModified,
+        profile: profile || undefined,
+      }),
+    }),
+  uninstallWisdomSkill: (skillId: string, profile?: string) =>
+    fetchJSON<Record<string, unknown>>("/api/wisdom/uninstall", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ skill_id: skillId, profile: profile || undefined }),
+    }),
+  acknowledgeWisdomNotifications: (profile?: string) =>
+    fetchJSON<{ events: Array<Record<string, unknown>> }>(
+      "/api/wisdom/notifications",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mark_seen: true,
+          profile: profile || undefined,
+        }),
+      },
+    ),
+  suggestWisdomSkill: (
+    skill: string,
+    profile?: string,
+    description?: string,
+    systemSpecification?: Record<string, unknown>,
+  ) =>
+    fetchJSON<WisdomPreparedDraft | WisdomSubmittedDraft>("/api/wisdom/suggest", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        skill,
+        description,
+        system_specification: systemSpecification,
+        profile: profile || undefined,
+      }),
+    }),
+  reviewWisdomDraft: (
+    draftId: string,
+    acknowledge: boolean,
+    profile?: string,
+  ) =>
+    fetchJSON<WisdomDraftReview>("/api/wisdom/review", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        draft_id: draftId,
+        acknowledge,
+        profile: profile || undefined,
+      }),
+    }),
+  decideWisdomDraft: (
+    draftId: string,
+    decision: "approve" | "decline",
+    profile?: string,
+  ) =>
+    fetchJSON<Record<string, unknown>>(`/api/wisdom/${decision}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ draft_id: draftId, profile: profile || undefined }),
+    }),
   toggleSkill: (name: string, enabled: boolean, profile?: string) =>
     fetchJSON<{ ok: boolean }>("/api/skills/toggle", {
       method: "PUT",
@@ -2314,6 +2482,148 @@ export interface SkillInfo {
   description: string;
   category: string;
   enabled: boolean;
+}
+
+export interface WisdomStatus {
+  configured: boolean;
+  gateway_available: boolean;
+  capability_advertised: boolean;
+  verified_org_id: string | null;
+  display_scopes: string[];
+  error?: string | null;
+}
+
+export interface WisdomCandidate {
+  local_skill_id: string;
+  name: string;
+  path: string;
+  content_hash: string;
+  eligibility: "eligible" | "instruction_only_fork_required";
+  reason: string | null;
+  qualification: string;
+}
+
+export interface WisdomCandidateEvent {
+  id: string;
+  kind: "wisdom.candidate";
+  session_id: string | null;
+  task_id: string | null;
+  content_hash: string;
+  payload: {
+    skill_name: string;
+    qualification: string;
+    local_reasons: Record<string, unknown>;
+    consent_required: boolean;
+    networked: false;
+  };
+}
+
+export interface WisdomPreparedDraft {
+  network_submission: false;
+  local_draft_id: string;
+  overlay_path: string;
+  drafted_description: string;
+  system_specification: Record<string, unknown>;
+  next_step: string;
+}
+
+export interface WisdomLocalScan {
+  guard: Record<string, unknown>;
+  skill_evaluator: Record<string, unknown>;
+}
+
+export interface WisdomSubmittedDraft {
+  draft: WisdomDraft;
+  local_scan: WisdomLocalScan;
+  notice: string;
+}
+
+export interface WisdomSkillSummary {
+  id: string;
+  slug: string;
+  state: string;
+  latest_version: number | null;
+  author_description: string | null;
+  install_count: number;
+  scan_verdict?: string | null;
+  system_spec?: Record<string, unknown> | null;
+}
+
+export interface WisdomDiscovery {
+  skills: WisdomSkillSummary[];
+  next_cursor: string | null;
+}
+
+export interface WisdomDraft {
+  id: string;
+  slug: string;
+  state: string;
+  authorDescription: string | null;
+  explanation?: string | null;
+  scan?: Record<string, unknown> | null;
+  scanVerdict: string | null;
+  systemSpec?: Record<string, unknown> | null;
+  updatedAt: string;
+}
+
+export interface WisdomSkillDetail {
+  latest_version_detail?: Record<string, unknown>;
+  local_compatibility?: Record<string, unknown>;
+  skill: Record<string, unknown>;
+  versions: Array<Record<string, unknown>>;
+}
+
+export interface WisdomDraftReview {
+  draft: WisdomDraft & Record<string, unknown>;
+  files: Array<{
+    path: string;
+    mode: "file" | "exec";
+    hash: string;
+    content_utf8: string;
+  }>;
+  hashes: {
+    content: string;
+    author_description: string;
+    package_manifest: string;
+  };
+  receipt: string | null;
+}
+
+export interface WisdomVersionContent {
+  commit: string;
+  content_hash: string;
+  files: Array<{
+    path: string;
+    mode: "file" | "exec";
+    hash: string;
+    content_utf8: string;
+  }>;
+}
+
+export interface WisdomManagedInstall {
+  skill_id: string;
+  slug: string;
+  version: number;
+  update_mode: "AUTO_WITH_NOTICE" | "MANUAL" | "REQUIRED";
+  state: string;
+  target_path: string;
+}
+
+export interface WisdomInstallations {
+  installations: WisdomManagedInstall[];
+  notifications: Array<Record<string, unknown>>;
+}
+
+export interface WisdomActionPlan {
+  receipt?: string;
+  state?: string;
+  skill_id: string;
+  version?: number;
+  compatibility?: { outcome: string; reasons?: string[] };
+  sensitive_expansion?: string[];
+  modified?: boolean;
+  update_mode?: string;
+  allowed?: boolean;
 }
 
 export interface SkillContent {
