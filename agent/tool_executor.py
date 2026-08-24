@@ -32,6 +32,10 @@ from agent.display import (
     redact_tool_args_for_display as _redact_tool_args_for_display,
     _detect_tool_failure,
 )
+from agent.external_delivery import (
+    TERMINAL_RESULT_METADATA_KEY,
+    capture_terminal_result_metadata,
+)
 from agent.message_sanitization import coalesce_tool_call_id
 from agent.tool_dispatch_helpers import (
     _NEVER_PARALLEL_TOOLS,
@@ -535,6 +539,32 @@ def _managed_values(
 _TOOL_ACTIVITY_HEARTBEAT_INTERVAL_S = 30.0
 
 
+def _note_verified_tool_progress(
+    tool_name: str | None, result: Any, tool_args: dict[str, Any],
+) -> None:
+    """Record a VERIFIED tool execution as progress on the kanban board.
+
+    Separate from ``agent._touch_activity``, the LIVENESS clock: that one is
+    stamped by stream chunks, API waits and the in-flight ticker above, so a
+    worker reasoning in a loop keeps it fresh forever. Progress is stamped
+    exactly once per tool call, after the call returned, with its observed
+    result — the bridge itself refuses refused/failed/read-only/bookkeeping
+    calls, so "a tool was attempted" never counts and the in-flight ticker
+    deliberately does not feed it.
+
+    Gated on the dispatcher-spawned-worker env var before importing anything,
+    so a normal chat session pays nothing. Best-effort: a bridge failure must
+    never break the agent loop.
+    """
+    if not os.environ.get("HERMES_KANBAN_TASK"):
+        return
+    try:
+        from tools.kanban_tools import note_tool_progress_from_env
+        note_tool_progress_from_env(tool_name, result, tool_args=tool_args)
+    except Exception:
+        pass
+
+
 def _run_tool_activity_heartbeat(
     agent,
     stop_event: threading.Event,
@@ -723,10 +753,16 @@ def _run_agent_tool_execution_middleware(
         )
         _hb_thread.start()
         try:
-            return execute(final_args)
+            result = execute(final_args)
         finally:
             _hb_stop.set()
             _hb_thread.join(timeout=2.0)
+        # Kanban progress lease: every tool — sequential and concurrent —
+        # funnels through this middleware, and only here is the call known
+        # to have been dispatched (not refused) with an observed result. A
+        # raised tool never reaches this line.
+        _note_verified_tool_progress(function_name, result, final_args)
+        return result
 
     def _hermes_pipeline(relay_args: dict[str, Any]) -> Any:
         request_result = apply_tool_request_middleware(
@@ -1809,6 +1845,10 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
         agent._touch_activity(f"tool completed: {name} ({tool_duration:.1f}s){_status_suffix}")
 
         display_function_result = function_result
+        _terminal_result_metadata = capture_terminal_result_metadata(
+            name,
+            function_result,
+        )
         function_result = maybe_persist_tool_result(
             content=function_result,
             tool_name=name,
@@ -1842,6 +1882,10 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
             tool_call_id,
             effect_disposition=effect_disposition,
         )
+        if _terminal_result_metadata is not None:
+            tool_message[TERMINAL_RESULT_METADATA_KEY] = (
+                _terminal_result_metadata
+            )
         messages.append(tool_message)
         risk_metadata = tool_message.get("_tool_output_risk")
         if not _flush_session_db_after_tool_progress(
@@ -1941,6 +1985,16 @@ def _append_cancelled_tool_results(messages: list, tool_calls, *, reason: str) -
             _pairing_tool_call_id(tc),
             effect_disposition="none",
         ))
+
+
+def _session_search_scope_context(agent) -> dict[str, Any]:
+    """Return native agent provenance used by Telegram session-search scoping."""
+    return {
+        "current_session_id": agent.session_id,
+        "current_platform": getattr(agent, "platform", None),
+        "current_chat_id": getattr(agent, "_chat_id", None),
+        "current_thread_id": getattr(agent, "_thread_id", None),
+    }
 
 
 def execute_tool_calls_sequential(agent, assistant_message, messages: list, effective_task_id: str, api_call_count: int = 0, *, finalize: bool = True) -> None:
@@ -2137,8 +2191,10 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                     window=next_args.get("window", 5),
                     sort=next_args.get("sort"),
                     detail=next_args.get("detail", "adaptive"),
+                    profile=next_args.get("profile"),
+                    scope=next_args.get("scope"),
                     db=session_db,
-                    current_session_id=agent.session_id,
+                    **_session_search_scope_context(agent),
                 )
             function_result, function_args, middleware_trace, _execution_blocked, _execution_dispatched = _managed_values(_run_agent_tool_execution_middleware(
                 agent,
@@ -2731,6 +2787,10 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
             logging.debug("Tool result (%d chars): %s", len(_log_result), _log_result)
 
         display_function_result = function_result
+        _terminal_result_metadata = capture_terminal_result_metadata(
+            function_name,
+            function_result,
+        )
         function_result = maybe_persist_tool_result(
             content=function_result,
             tool_name=function_name,
@@ -2757,6 +2817,8 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
             tool_call_id,
             effect_disposition="unknown" if _execution_timed_out else None,
         )
+        if _terminal_result_metadata is not None:
+            tool_message[TERMINAL_RESULT_METADATA_KEY] = _terminal_result_metadata
         messages.append(tool_message)
         risk_metadata = tool_message.get("_tool_output_risk")
         if not _flush_session_db_after_tool_progress(

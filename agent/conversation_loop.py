@@ -1831,6 +1831,10 @@ def run_conversation(
     persist_user_display_kind: Optional[str] = None,
     persist_user_display_metadata: Optional[Dict[str, Any]] = None,
     moa_config: Optional[dict[str, Any]] = None,
+    *,
+    current_user_text: Optional[str] = None,
+    reply_to_text: Optional[str] = None,
+    internal_context: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Run a complete conversation with tool calling until completion.
@@ -1905,6 +1909,9 @@ def run_conversation(
         stream_callback,
         persist_user_message,
         persist_user_timestamp,
+        current_user_text=current_user_text,
+        reply_to_text=reply_to_text,
+        internal_context=internal_context,
         persist_user_display_kind=persist_user_display_kind,
         persist_user_display_metadata=persist_user_display_metadata,
         restore_or_build_system_prompt=_restore_or_build_system_prompt,
@@ -7456,6 +7463,42 @@ def run_conversation(
                     failed = True
                     break
 
+                # A deterministic foreground terminal workflow may have
+                # delivered the complete user-visible response itself. Its
+                # per-tool receipt is a control side channel, not model-visible
+                # stdout. Consume it only after the full tool batch completes.
+                try:
+                    from agent.external_delivery import (
+                        consume_external_delivery_receipts,
+                    )
+
+                    _external_delivery_receipts = consume_external_delivery_receipts(
+                        session_id=agent.session_id or "",
+                        turn_id=turn_id,
+                        tool_calls=assistant_message.tool_calls,
+                        messages=messages,
+                    )
+                except Exception:
+                    logger.warning(
+                        "external delivery receipt consumption failed",
+                        exc_info=True,
+                    )
+                    _external_delivery_receipts = []
+                if _external_delivery_receipts and len(assistant_message.tool_calls) == 1:
+                    agent._turn_external_delivery_receipts = (
+                        _external_delivery_receipts
+                    )
+                    _turn_exit_reason = "external_delivery_complete"
+                    final_response = "NO_REPLY"
+                    messages.append(
+                        {
+                            "role": "assistant",
+                            "content": final_response,
+                            "finish_reason": "external_delivery_complete",
+                        }
+                    )
+                    break
+
                 if agent._tool_guardrail_halt_decision is not None:
                     decision = agent._tool_guardrail_halt_decision
                     _turn_exit_reason = "guardrail_halt"
@@ -8587,6 +8630,9 @@ def run_conversation(
         turn_id=turn_id,
         user_message=user_message,
         original_user_message=original_user_message,
+        current_user_text=current_user_text,
+        reply_to_text=reply_to_text,
+        internal_context=internal_context,
         _should_review_memory=_should_review_memory,
         _turn_exit_reason=_turn_exit_reason,
         _pending_verification_response=_pending_verification_response,

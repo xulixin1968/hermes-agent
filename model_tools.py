@@ -1499,6 +1499,8 @@ def handle_function_call(
                         function_name, next_args,
                         task_id=task_id,
                         session_id=session_id,
+                        turn_id=turn_id,
+                        tool_call_id=tool_call_id,
                         enabled_tools=sandbox_enabled,
                     )
             else:
@@ -1507,6 +1509,8 @@ def handle_function_call(
                         function_name, next_args,
                         task_id=task_id,
                         session_id=session_id,
+                        turn_id=turn_id,
+                        tool_call_id=tool_call_id,
                         user_task=user_task,
                     )
             if skip_tool_execution_middleware:
@@ -1545,6 +1549,16 @@ def handle_function_call(
             duration_ms=duration_ms,
             middleware_trace=list(_tool_middleware_trace),
         )
+
+        # Kanban completion integrity (#32746): record only a tool that
+        # actually returned from the real dispatch boundary. The recorder is
+        # a no-op outside dispatcher-owned worker processes.
+        try:
+            from tools.kanban_tools import record_worker_tool_result
+
+            record_worker_tool_result(function_name, result)
+        except Exception:
+            logger.debug("kanban worker evidence recording failed", exc_info=True)
 
         # Generic tool-result canonicalization seam: plugins receive the
         # final result string (JSON, usually) and may replace it by
