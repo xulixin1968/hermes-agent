@@ -118,6 +118,6 @@ def build_update_parser(subparsers, *, cmd_update: Callable) -> None:
         help="Update code and dependencies but skip the final gateway restart. "
         "Use for cron/automated updates that run inside the gateway process: "
         "the gateway would otherwise restart its own cgroup and kill the updater. "
-        "Pair with a separate restart step (e.g. a cron that runs 10-15 min later).",
+        "Pair with a separate restart step (e.g. systemd timer hermes-gateway-daily-restart at 07:45 for the 07:00 cron).",
     )
     update_parser.set_defaults(func=cmd_update)
