@@ -7,6 +7,7 @@ from agent.transports.types import (
     ToolCall,
     Usage,
     build_tool_call,
+    is_normalized_terminal_finish_reason,
     map_finish_reason,
 )
 
@@ -115,11 +116,19 @@ class TestMapFinishReason:
         assert map_finish_reason("max_tokens", self.ANTHROPIC_MAP) == "length"
         assert map_finish_reason("refusal", self.ANTHROPIC_MAP) == "content_filter"
 
-    def test_unknown_reason_defaults_to_stop(self):
-        assert map_finish_reason("something_new", self.ANTHROPIC_MAP) == "stop"
+    def test_unknown_reason_is_preserved(self):
+        assert map_finish_reason("something_new", self.ANTHROPIC_MAP) == "something_new"
 
     def test_none_reason(self):
-        assert map_finish_reason(None, self.ANTHROPIC_MAP) == "stop"
+        assert map_finish_reason(None, self.ANTHROPIC_MAP) is None
+
+
+class TestNormalizedTerminalFinishReason:
+    def test_only_normalized_stop_is_terminal(self):
+        assert is_normalized_terminal_finish_reason("stop") is True
+        assert is_normalized_terminal_finish_reason(" length ") is False
+        assert is_normalized_terminal_finish_reason("provider_new") is False
+        assert is_normalized_terminal_finish_reason(None) is False
 
 
 # ---------------------------------------------------------------------------
