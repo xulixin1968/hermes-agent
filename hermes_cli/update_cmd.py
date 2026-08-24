@@ -27,6 +27,7 @@ import hashlib
 import json
 import logging
 import os
+import signal
 import shlex
 import shutil
 import subprocess
@@ -3249,6 +3250,120 @@ def _print_fetch_failure(stderr: str) -> None:
         print(f"  {stderr.splitlines()[0]}")
 
 
+UPDATE_CHECK_FETCH_TIMEOUT_SECONDS = 30
+
+
+def _update_check_fetch_popen_kwargs() -> dict:
+    """Isolate a fetch so timeout handling can stop all of its children."""
+    if sys.platform == "win32":
+        from hermes_cli._subprocess_compat import windows_hide_flags
+
+        return {
+            "creationflags": windows_hide_flags()
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        }
+    return {"start_new_session": True}
+
+
+def _terminate_update_check_fetch(proc: subprocess.Popen) -> bool:
+    """Stop and reap a timed-out fetch process tree before cleanup begins."""
+    if sys.platform == "win32":
+        from hermes_cli._subprocess_compat import windows_hide_flags
+
+        try:
+            killed = subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                capture_output=True,
+                timeout=10,
+                check=False,
+                creationflags=windows_hide_flags(),
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            proc.kill()
+            proc.wait(timeout=5)
+            return False
+        if killed.returncode != 0:
+            proc.kill()
+        proc.wait(timeout=5)
+        return killed.returncode == 0
+
+    pgid = proc.pid
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        proc.wait(timeout=1)
+    except subprocess.TimeoutExpired:
+        pass
+
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return True
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    proc.wait(timeout=5)
+    deadline = _time.monotonic() + 5
+    while _time.monotonic() < deadline:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return True
+        _time.sleep(0.05)
+    return False
+
+
+def _run_update_check_fetch(
+    git_cmd: list[str],
+    depth_args: list[str],
+    remote: str,
+    branch: str,
+    repo_root: Path,
+    *,
+    timeout_seconds: Optional[float] = None,
+) -> subprocess.CompletedProcess:
+    """Run one bounded update-check fetch and clean abandoned temp packs."""
+    if timeout_seconds is None:
+        timeout_seconds = UPDATE_CHECK_FETCH_TIMEOUT_SECONDS
+    cmd = git_cmd + ["fetch"] + depth_args + [remote, branch]
+    proc = subprocess.Popen(
+        cmd,
+        cwd=repo_root,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        **_update_check_fetch_popen_kwargs(),
+    )
+    safe_to_sweep = True
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_seconds)
+        result = subprocess.CompletedProcess(
+            cmd, proc.returncode, stdout=stdout, stderr=stderr
+        )
+    except subprocess.TimeoutExpired:
+        safe_to_sweep = _terminate_update_check_fetch(proc)
+        result = subprocess.CompletedProcess(
+            cmd,
+            124,
+            stdout="",
+            stderr=(
+                "git fetch timed out after "
+                f"{UPDATE_CHECK_FETCH_TIMEOUT_SECONDS} seconds"
+            ),
+        )
+
+    if result.returncode != 0 and safe_to_sweep:
+        from hermes_cli.gitlock import clear_stale_git_artifacts
+
+        clear_stale_git_artifacts(repo_root, temp_pack_min_age_seconds=0)
+    return result
+
+
 def _cmd_update_check(branch: str = "main", *, branch_explicit: bool = False):
     """Implement ``hermes update --check``: fetch and report without installing.
 
@@ -3292,11 +3407,11 @@ def _cmd_update_check(branch: str = "main", *, branch_explicit: bool = False):
     # lock file) behind; every later fetch then fails with "File exists" and
     # the check reports a hard failure (or, in the banner path, silently
     # compares stale refs). Self-heal abandoned locks before fetching.
-    from hermes_cli.gitlock import clear_stale_git_locks
+    from hermes_cli.gitlock import clear_stale_git_artifacts
 
-    cleared = clear_stale_git_locks(_m().PROJECT_ROOT)
-    for lock_path in cleared:
-        print(f"  (removed stale git lock: {lock_path})")
+    cleared = clear_stale_git_artifacts(_m().PROJECT_ROOT)
+    for artifact_path in cleared:
+        print(f"  (removed stale git artifact: {artifact_path})")
 
     # Fetch only the branch we compare against; prefer upstream as the canonical
     # reference. A bare `git fetch <remote>` pulls every ref, and this repo has
@@ -3337,11 +3452,12 @@ def _cmd_update_check(branch: str = "main", *, branch_explicit: bool = False):
         fetch_result = None
         if has_upstream_remote:
             print("→ Fetching from upstream...")
-            fetch_result = subprocess.run(
-                git_cmd + ["fetch"] + depth_args + ["upstream", branch],
-                cwd=_m().PROJECT_ROOT,
-                capture_output=True,
-                text=True, encoding="utf-8", errors="replace",
+            fetch_result = _run_update_check_fetch(
+                git_cmd,
+                depth_args,
+                "upstream",
+                branch,
+                _m().PROJECT_ROOT,
             )
         if fetch_result is not None and fetch_result.returncode == 0:
             upstream_exists = True
@@ -3349,22 +3465,24 @@ def _cmd_update_check(branch: str = "main", *, branch_explicit: bool = False):
         else:
             # No upstream remote, or the upstream fetch failed — use origin.
             print("→ Fetching from origin...")
-            fetch_result = subprocess.run(
-                git_cmd + ["fetch"] + depth_args + ["origin", branch],
-                cwd=_m().PROJECT_ROOT,
-                capture_output=True,
-                text=True, encoding="utf-8", errors="replace",
+            fetch_result = _run_update_check_fetch(
+                git_cmd,
+                depth_args,
+                "origin",
+                branch,
+                _m().PROJECT_ROOT,
             )
             upstream_exists = False
             compare_branch = f"origin/{branch}"
     else:
         # Non-default branch: compare against origin/<branch> directly.
         print("→ Fetching from origin...")
-        fetch_result = subprocess.run(
-            git_cmd + ["fetch"] + depth_args + ["origin", branch],
-            cwd=_m().PROJECT_ROOT,
-            capture_output=True,
-            text=True, encoding="utf-8", errors="replace",
+        fetch_result = _run_update_check_fetch(
+            git_cmd,
+            depth_args,
+            "origin",
+            branch,
+            _m().PROJECT_ROOT,
         )
         upstream_exists = False
         compare_branch = f"origin/{branch}"
@@ -6076,15 +6194,14 @@ def _cmd_update_impl(args, gateway_mode: bool):
         # against.
         branch = _m()._resolve_update_branch(args)
 
-        # Self-heal abandoned git lock files (e.g. .git/shallow.lock left by a
-        # crashed fetch) before the fetch — otherwise the update fails with
-        # "Unable to create .../shallow.lock: File exists" and never reaches
-        # the network.
-        from hermes_cli.gitlock import clear_stale_git_locks
+        # Self-heal abandoned git artifacts before fetching: stale lock files
+        # wedge later operations, while interrupted index-pack temp files can
+        # otherwise accumulate without bound.
+        from hermes_cli.gitlock import clear_stale_git_artifacts
 
-        cleared = clear_stale_git_locks(_m().PROJECT_ROOT)
+        cleared = clear_stale_git_artifacts(_m().PROJECT_ROOT)
         if cleared:
-            print("  (removed stale git lock(s): %s)" % ", ".join(cleared))
+            print("  (removed stale git artifact(s): %s)" % ", ".join(cleared))
 
         print("→ Fetching updates...")
         fetch_result = subprocess.run(
