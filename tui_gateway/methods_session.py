@@ -14,7 +14,21 @@ _profile_scoped = _registry.profile_scoped
 @method("session.create")
 def _(rid, params: dict) -> dict:
     sid = uuid.uuid4().hex[:8]
-    key = _new_session_key()
+    restore_session_id = str(params.get("restore_session_id") or "").strip()
+    if restore_session_id:
+        parts = restore_session_id.split("_")
+        valid_restore_id = (
+            len(parts) == 3
+            and len(parts[0]) == 8
+            and parts[0].isdigit()
+            and len(parts[1]) == 6
+            and parts[1].isdigit()
+            and len(parts[2]) == 6
+            and all(char in "0123456789abcdef" for char in parts[2])
+        )
+        if not valid_restore_id:
+            return _err(rid, 4006, "invalid restore_session_id")
+    key = restore_session_id or _new_session_key()
     cols = int(params.get("cols", 80))
     history = _coerce_seed_history(params.get("messages"))
     title = str(params.get("title") or "").strip()
@@ -41,6 +55,17 @@ def _(rid, params: dict) -> dict:
     # and each turn re-bind HERMES_HOME. None/own profile → launch (unchanged).
     profile = (params.get("profile") or "").strip() or None
     profile_home = _profile_home(profile)
+
+    # A restored key is client-supplied, so it may only name the exact class of
+    # identity this path repairs: a valid lazy key with no durable row. Reusing
+    # an existing row would start with empty history and append future turns to
+    # a real conversation without having resumed it.
+    if restore_session_id:
+        with _profile_db(params) as restore_db:
+            if restore_db is None:
+                return _db_unavailable_error(rid, code=5000)
+            if restore_db.get_session(restore_session_id):
+                return _err(rid, 4090, "restore_session_id already exists")
 
     # The desktop composer owns its model/effort/fast as plain UI state and ships
     # it on every session.create. Honor each as a PER-SESSION override (built into
@@ -75,6 +100,15 @@ def _(rid, params: dict) -> dict:
     lease = None  # claimed lazily on the first turn (_ensure_active_session_slot)
 
     with _sessions_lock:
+        if restore_session_id:
+            restore_home = str(profile_home) if profile_home is not None else None
+            if any(
+                isinstance(record, dict)
+                and str(record.get("session_key") or "") == restore_session_id
+                and (record.get("profile_home") or None) == restore_home
+                for record in _sessions.values()
+            ):
+                return _err(rid, 4090, "restore_session_id is already live")
         _sessions[sid] = {
             "agent": None,
             "agent_error": None,
