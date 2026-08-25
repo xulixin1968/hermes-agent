@@ -183,10 +183,13 @@ class TestFederatedSearch:
             return_value=config,
         ), patch(
             "plugins.web.federated.provider._search_one_backend",
-            return_value=[
-                {"title": "R1", "url": "https://r1.com", "description": "D1"},
-                {"title": "R2", "url": "https://r2.com", "description": "D2"},
-            ],
+            return_value=(
+                [
+                    {"title": "R1", "url": "https://r1.com", "description": "D1"},
+                    {"title": "R2", "url": "https://r2.com", "description": "D2"},
+                ],
+                None,
+            ),
         ):
             result = provider.search("test", limit=5)
             assert result["success"] is True
@@ -238,10 +241,13 @@ class TestFederatedSearch:
             return_value=config,
         ), patch(
             "plugins.web.federated.provider._search_one_backend",
-            return_value=[
-                {"title": f"R{i}", "url": f"https://r{i}.com", "description": ""}
-                for i in range(5)
-            ],
+            return_value=(
+                [
+                    {"title": f"R{i}", "url": f"https://r{i}.com", "description": ""}
+                    for i in range(5)
+                ],
+                None,
+            ),
         ):
             result = provider.search("test")
             assert result["success"] is True
@@ -259,7 +265,7 @@ class TestFederatedSearch:
             return_value=config,
         ), patch(
             "plugins.web.federated.provider._search_one_backend",
-            return_value=[{"title": "R", "url": "https://r.com", "description": ""}],
+            return_value=([{"title": "R", "url": "https://r.com", "description": ""}], None),
         ):
             result = provider.search("test")
             assert result["success"] is True
@@ -278,10 +284,10 @@ class TestFederatedSearch:
 
         def slow_backend(backend, query, limit):
             block_signal.wait()  # block until released
-            return []
+            return [], None
 
         def fast_backend(backend, query, limit):
-            return [{"title": "Fast", "url": "https://f.com", "description": ""}]
+            return [{"title": "Fast", "url": "https://f.com", "description": ""}], None
 
         config = {
             "backends": [
@@ -323,10 +329,13 @@ class TestFederatedSearch:
             return_value=config,
         ), patch(
             "plugins.web.federated.provider._search_one_backend",
-            return_value=[
-                {"title": f"R{i}", "url": f"https://r{i}.com", "description": ""}
-                for i in range(10)
-            ],
+            return_value=(
+                [
+                    {"title": f"R{i}", "url": f"https://r{i}.com", "description": ""}
+                    for i in range(10)
+                ],
+                None,
+            ),
         ):
             result = provider.search("test", limit=3)
             assert result["success"] is True
@@ -346,10 +355,13 @@ class TestFederatedSearch:
             return_value=config,
         ), patch(
             "plugins.web.federated.provider._search_one_backend",
-            return_value=[
-                {"title": f"R{i}", "url": f"https://r{i}.com", "description": ""}
-                for i in range(10)
-            ],
+            return_value=(
+                [
+                    {"title": f"R{i}", "url": f"https://r{i}.com", "description": ""}
+                    for i in range(10)
+                ],
+                None,
+            ),
         ):
             result = provider.search("test", limit=10)
             assert result["success"] is True
@@ -387,7 +399,7 @@ class TestConfigurableSettings:
             return_value=config,
         ), patch(
             "plugins.web.federated.provider._search_one_backend",
-            return_value=[{"title": "R", "url": "https://r.com", "description": ""}],
+            return_value=([{"title": "R", "url": "https://r.com", "description": ""}], None),
         ):
             p = FederatedSearchProvider()
             result = p.search("test")
