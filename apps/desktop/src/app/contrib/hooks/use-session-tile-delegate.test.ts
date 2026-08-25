@@ -2,6 +2,7 @@ import { renderHook } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type * as HermesModule from '@/hermes'
+import { clearSessionDraft, stashSessionDraft } from '@/store/composer'
 import { setSessionOwnerHint, setSessions } from '@/store/session'
 import { sessionTileDelegate } from '@/store/session-states'
 import type { SessionInfo } from '@/types/hermes'
@@ -130,6 +131,100 @@ describe('useSessionTileDelegate resumeTile', () => {
       undefined
     )
     expect(requestGateway).not.toHaveBeenCalled()
+  })
+
+  it('recreates a never-persisted tab runtime under the saved draft key after restart', async () => {
+    const draftId = '20260825_032826_012255'
+    stashSessionDraft(draftId, 'ape shared Tailscale with me', [])
+
+    const requestGateway = vi.fn(async (method: string, params?: Record<string, unknown>) => {
+      if (method === 'session.resume') {
+        throw new Error('4007 session not found')
+      }
+
+      if (method === 'session.create') {
+        return {
+          info: { model: 'gpt-test' },
+          message_count: 0,
+          messages: [],
+          session_id: 'runtime-restored-draft',
+          stored_session_id: draftId
+        } as never
+      }
+
+      throw new Error(`unexpected ${method}: ${JSON.stringify(params)}`)
+    })
+
+    const updateSessionState = vi.fn()
+
+    renderTile(requestGateway, { updateSessionState })
+
+    await expect(sessionTileDelegate()!.resumeTile(draftId)).resolves.toBe('runtime-restored-draft')
+    expect(requestGateway).toHaveBeenNthCalledWith(1, 'session.resume', {
+      cols: 96,
+      omit_messages: true,
+      session_id: draftId
+    })
+    expect(requestGateway).toHaveBeenNthCalledWith(2, 'session.create', {
+      cols: 96,
+      restore_session_id: draftId,
+      source: 'desktop'
+    })
+    expect(updateSessionState).toHaveBeenCalledWith('runtime-restored-draft', expect.any(Function), draftId)
+
+    clearSessionDraft(draftId)
+  })
+
+  it('rejects and closes a fallback runtime when an older backend changes the draft key', async () => {
+    const draftId = '20260825_032826_012255'
+    stashSessionDraft(draftId, 'saved draft', [])
+
+    const requestGateway = vi.fn(async (method: string) => {
+      if (method === 'session.resume') {
+        throw new Error('4007 session not found')
+      }
+
+      if (method === 'session.create') {
+        return {
+          info: {},
+          message_count: 0,
+          messages: [],
+          session_id: 'runtime-wrong-key',
+          stored_session_id: '20260825_040000_deadbe'
+        } as never
+      }
+
+      if (method === 'session.close') {
+        return {} as never
+      }
+
+      throw new Error(`unexpected ${method}`)
+    })
+
+    renderTile(requestGateway)
+
+    await expect(sessionTileDelegate()!.resumeTile(draftId)).rejects.toThrow('did not preserve its session key')
+    expect(requestGateway).toHaveBeenNthCalledWith(3, 'session.close', { session_id: 'runtime-wrong-key' })
+
+    clearSessionDraft(draftId)
+  })
+
+  it('does not fork an ordinary missing session when there is no saved local draft', async () => {
+    const missingId = '20260825_030000_abcdef'
+    clearSessionDraft(missingId)
+
+    const requestGateway = vi.fn(async (method: string) => {
+      if (method === 'session.resume') {
+        throw new Error('4007 session not found')
+      }
+
+      throw new Error(`unexpected ${method}`)
+    })
+
+    renderTile(requestGateway)
+
+    await expect(sessionTileDelegate()!.resumeTile(missingId)).rejects.toThrow('4007 session not found')
+    expect(requestGateway).toHaveBeenCalledTimes(1)
   })
 
   it('routes a Bot tile prefetch and resume through its exact connection owner', async () => {

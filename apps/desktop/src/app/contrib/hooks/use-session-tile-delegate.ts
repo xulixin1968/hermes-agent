@@ -2,14 +2,19 @@ import { useEffect } from 'react'
 
 import { getLatestSessionMessages, PROMPT_SUBMIT_REQUEST_TIMEOUT_MS } from '@/hermes'
 import { toChatMessages } from '@/lib/chat-messages'
+import { takeSessionDraft } from '@/store/composer'
 import { getSessionOwnerHint } from '@/store/session'
 import { requestForSessionProfile, type SessionOwnerScope } from '@/store/session-request-router'
 import { publishSessionState, sessionTileOwnerRoute, setSessionTileDelegate } from '@/store/session-states'
-import type { SessionResumeResponse } from '@/types/hermes'
+import type { SessionCreateResponse, SessionResumeResponse } from '@/types/hermes'
 
 import type { usePromptActions } from '../../session/hooks/use-prompt-actions'
 import { singleFlightSessionResume } from '../../session/hooks/use-prompt-actions/single-flight-resume'
-import { markSessionRecentlyInterrupted, withSessionNotFoundResume } from '../../session/hooks/use-prompt-actions/utils'
+import {
+  isSessionNotFoundError,
+  markSessionRecentlyInterrupted,
+  withSessionNotFoundResume
+} from '../../session/hooks/use-prompt-actions/utils'
 import { resolveSessionProfile } from '../../session/hooks/use-session-actions/utils'
 import type { useSessionStateCache } from '../../session/hooks/use-session-state-cache'
 import type { GatewayRequester } from '../types'
@@ -175,9 +180,11 @@ export function useSessionTileDelegate({
             ? { connectionId: owner.connectionId, profile: owner.targetProfile || owner.profile }
             : owner
 
-        const [prefetch, resumed] = await Promise.all([
-          getLatestSessionMessages(storedSessionId, restScope).catch(() => null),
-          singleFlightSessionResume(storedSessionId, () =>
+        const prefetch = getLatestSessionMessages(storedSessionId, restScope).catch(() => null)
+        let resumed: SessionCreateResponse | SessionResumeResponse
+
+        try {
+          resumed = await singleFlightSessionResume(storedSessionId, () =>
             requestForSessionProfile<SessionResumeResponse>(owner, requestGateway, 'session.resume', {
               session_id: storedSessionId,
               cols: 96,
@@ -185,7 +192,43 @@ export function useSessionTileDelegate({
               ...(owner ? { profile: typeof owner === 'string' ? owner : owner.profile } : {})
             })
           )
-        ])
+        } catch (error) {
+          const draft = takeSessionDraft(storedSessionId)
+
+          if (!isSessionNotFoundError(error) || (!draft.text.trim() && draft.attachments.length === 0)) {
+            throw error
+          }
+
+          // A never-sent tab has a stable stored key in localStorage but no DB
+          // row by design. After the backend process dies there is therefore
+          // nothing to resume. Recreate only this locally-proven draft class,
+          // preserving its key so the tab and composer stash stay attached.
+          const recreated = await requestForSessionProfile<SessionCreateResponse>(
+            owner,
+            requestGateway,
+            'session.create',
+            {
+              cols: 96,
+              restore_session_id: storedSessionId,
+              source: 'desktop',
+              ...(owner ? { profile: typeof owner === 'string' ? owner : owner.profile } : {})
+            }
+          )
+
+          if (recreated.stored_session_id !== storedSessionId) {
+            if (recreated.session_id) {
+              await requestForSessionProfile(owner, requestGateway, 'session.close', {
+                session_id: recreated.session_id
+              }).catch(() => undefined)
+            }
+
+            throw new Error('Draft runtime did not preserve its session key; update the owning Hermes backend.')
+          }
+
+          resumed = recreated
+        }
+
+        const prefetched = await prefetch
 
         const runtimeId = resumed?.session_id
 
@@ -199,7 +242,9 @@ export function useSessionTileDelegate({
             ...state,
             busy: Boolean(resumed?.info?.running),
             messages:
-              state.messages.length > 0 ? state.messages : toChatMessages(prefetch?.messages ?? resumed?.messages ?? [])
+              state.messages.length > 0
+                ? state.messages
+                : toChatMessages(prefetched?.messages ?? resumed?.messages ?? [])
           }),
           storedSessionId
         )
