@@ -5543,6 +5543,22 @@ def run_job(
     _cron_session_var = _VAR_MAP["HERMES_CRON_SESSION"]
     _cron_session_token = None
     _non_dispatcher_token = None
+    # Outcome of this run, threaded to the finally block so it closes the
+    # cron session with the correct end_reason. Values: "cron_failed" (any
+    # failure path) or "cron_complete" (success). A failed run must not be
+    # indistinguishable from a completed one (#88443). Held as the reason
+    # string directly (not a bool+map) so future reasons (e.g. "cron_cancelled",
+    # "cron_timeout") don't need another parallel mapping.
+    #
+    # Exits that determine the outcome, in control-flow order:
+    #   - lock fail-closed (raise before session creation) -> no session to
+    #     stamp, the finally's end_session guard no-ops
+    #   - result-shape failure (raise from the failed/completed check below)
+    #     -> "cron_failed"
+    #   - inactivity TimeoutError -> "cron_failed"
+    #   - any other exception -> "cron_failed"
+    #   - normal return -> "cron_complete" (the default, left untouched)
+    _cron_run_outcome = "cron_complete"
     try:
         if not _cwd_lock_acquired:
             # Fail closed (#79768): running without the lock would let a
@@ -6358,6 +6374,11 @@ def run_job(
     except Exception as e:
         error_msg = f"{type(e).__name__}: {str(e)}"
         logger.exception("Job '%s' failed: %s", job_name, error_msg)
+        # Stamp this run as failed so the finally block closes the cron
+        # session with end_reason="cron_failed" instead of "cron_complete"
+        # (#88443). A failed run must not be indistinguishable from a
+        # completed one.
+        _cron_run_outcome = "cron_failed"
         # Best-effort audit write on failure path. _audit_fire_id
         # may be unset if the exception fired before submit() — guard
         # with a None check so the audit write itself never raises.
@@ -6487,8 +6508,14 @@ def run_job(
                     except (Exception, KeyboardInterrupt):
                         continue
             try:
+                # Stamp the run's real outcome, not a blanket "complete".
+                # A failed run gets end_reason="cron_failed" so it stays
+                # distinguishable from a completed one (#88443). The first
+                # end_session wins (SessionDB UPDATE only fires when
+                # ended_at IS NULL), so this must be the correct reason here.
                 _session_db.end_session(
-                    _final_cron_session_id, "cron_complete"
+                    _final_cron_session_id,
+                    _cron_run_outcome,
                 )
             except (Exception, KeyboardInterrupt) as e:
                 logger.debug("Job '%s': failed to end session: %s", job_id, e)
