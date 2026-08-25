@@ -95,7 +95,7 @@ backends:
 
 | Key | Type | Required | Description |
 |-----|------|----------|-------------|
-| `name` | str | ✅ | Registered provider name. Must match an available provider (tavily, firecrawl, searxng, exa, parallel, ddgs, brave_free, xai). |
+| `name` | str | ✅ | Registered provider name. Must match an available provider (tavily, firecrawl, searxng, exa, parallel, ddgs, brave-free, keenable, xai). |
 | `required` | bool | `false` | When `true`, this backend's failure causes the entire search to fail, regardless of `min_backends`. |
 
 Registered providers use their existing credentials (`.env` API keys). No
